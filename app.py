@@ -7,10 +7,12 @@ from pathlib import Path
 import streamlit as st
 from fpdf import FPDF
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 
 # Path to static Noto Sans Telugu font for proper Telugu PDF text shaping
 FONT_PATH = Path(__file__).parent / "fonts" / "NotoSansTelugu-Regular.ttf"
+FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash")
 
 PROMPT_TEMPLATE = """You help Indian citizens write formal complaint letters.
 The citizen describes a civic/government problem in Telugu (voice or text), in a Telangana / Andhra Pradesh context.
@@ -67,14 +69,32 @@ def generate_complaint_data(
     else:
         contents = [f"{prompt}\n\nCitizen complaint:\n{user_text}"]
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.3,
-        ),
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0.3,
     )
+
+    models_to_try = [model_name] + [m for m in FALLBACK_MODELS if m != model_name]
+    response = None
+    last_err: Exception | None = None
+
+    for candidate_model in models_to_try:
+        try:
+            response = client.models.generate_content(
+                model=candidate_model,
+                contents=contents,
+                config=config,
+            )
+            break
+        except (genai_errors.ClientError, genai_errors.ServerError) as err:
+            last_err = err
+            # Fall back if model is unavailable (404) or temporarily overloaded (503)
+            if err.code in (404, 503):
+                continue
+            raise
+
+    if response is None:
+        raise last_err if last_err is not None else RuntimeError("Gemini request failed.")
 
     if not response.text:
         raise ValueError("Gemini returned an empty response. Please try again.")
